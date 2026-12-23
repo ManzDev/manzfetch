@@ -10,6 +10,8 @@ use crate::util::{cmd_output, read_trim};
 pub struct MemInfo {
     pub total: u64,
     pub available: Option<u64>,
+    /// Memory ceiling usable from inside WSL (the VM's assigned RAM).
+    pub usable: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +38,7 @@ pub struct Gpu {
     pub name: String,
     pub vram: Vram,
     pub driver: Option<String>,
+    pub temperature_c: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +46,7 @@ pub struct CpuInfo {
     pub model: String,
     pub cores: Option<u64>,
     pub threads: Option<u64>,
+    pub temperature_c: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +71,7 @@ pub struct DiskInfo {
     pub kind: String,
     pub total: u64,
     pub used: u64,
+    pub temperature_c: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,7 +99,8 @@ pub struct SystemInfo {
 
 /// Collect all available information. Missing values fall back to `Unknown`
 /// (or `None` for optional entries) instead of failing the whole run.
-pub fn collect() -> SystemInfo {
+pub fn collect(temperatures: bool) -> SystemInfo {
+    let _ = temperatures;
     let mut info = SystemInfo {
         user: env::var("USER")
             .or_else(|_| env::var("LOGNAME"))
@@ -111,6 +117,7 @@ pub fn collect() -> SystemInfo {
             model: "Unknown".to_string(),
             cores: None,
             threads: None,
+            temperature_c: None,
         },
         ram: None,
         gpus: Vec::new(),
@@ -123,7 +130,7 @@ pub fn collect() -> SystemInfo {
     };
 
     #[cfg(target_os = "linux")]
-    collect_linux(&mut info);
+    collect_linux(&mut info, temperatures);
 
     #[cfg(target_os = "macos")]
     collect_macos(&mut info);
@@ -283,7 +290,7 @@ impl LinuxDistro {
 }
 
 #[cfg(target_os = "linux")]
-fn collect_linux(info: &mut SystemInfo) {
+fn collect_linux(info: &mut SystemInfo, temperatures: bool) {
     let distro = LinuxDistro::load();
     info.os_id = if distro.id.is_empty() {
         "linux".to_string()
@@ -299,11 +306,21 @@ fn collect_linux(info: &mut SystemInfo) {
     let kernel_lower = kernel.to_lowercase();
 
     let wsl_detected = is_wsl(&kernel_lower);
+    let mut host_ram = None;
+    let mut host_temps = None;
     if wsl_detected {
         let cli = wsl_cli_info();
-        let (edition, windows_version, battery) = windows_host_info();
+        let WindowsHostInfo {
+            edition,
+            version,
+            ram,
+            battery,
+        } = windows_host_info();
+        if temperatures {
+            host_temps = Some(windows_temperatures());
+        }
         info.os_edition = edition.unwrap_or_else(|| "Windows".to_string());
-        info.os_version = cli.windows_version.or(windows_version);
+        info.os_version = cli.windows_version.or(version);
         let wsl_version = cli.wsl_version.or_else(|| {
             Some(if kernel_lower.contains("wsl2") {
                 "2".to_string()
@@ -317,18 +334,36 @@ fn collect_linux(info: &mut SystemInfo) {
             distro: distro.display_name(),
         });
         info.battery = battery;
+        host_ram = ram;
     } else {
         info.os_edition = distro.edition();
         info.os_version = distro.version();
         info.battery = battery_linux();
     }
 
-    info.cpu = cpu_linux();
-    info.ram = ram_linux();
+    info.cpu = cpu_linux(temperatures);
+    if let Some(host) = host_temps.as_ref() {
+        if info.cpu.temperature_c.is_none() {
+            info.cpu.temperature_c = select_host_cpu_temperature(&host.cpu);
+        }
+    }
+    let guest_ram = ram_linux();
+    if let Some(host) = host_ram.as_mut() {
+        if let Some(guest) = guest_ram.as_ref() {
+            host.usable = Some(guest.total.min(host.total));
+        }
+    }
+    info.ram = host_ram.or(guest_ram);
     info.gpus = gpus_linux(wsl_detected);
+    if let Some(host) = host_temps.as_ref() {
+        apply_host_gpu_temperatures(&mut info.gpus, host);
+    }
     info.uptime_secs = uptime_linux();
     info.load5 = loadavg_linux();
-    info.disks = disks_linux();
+    info.disks = disks_linux(temperatures);
+    if let Some(host) = host_temps.as_ref() {
+        apply_host_disk_temperatures(&mut info.disks, host);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -442,14 +477,305 @@ fn looks_like_version(value: &str) -> bool {
     value.contains('.') && value.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
-/// Query Windows for its edition and, when running on battery, battery state.
-/// Returns `(edition, version, battery)`; all fields are best effort.
+/// Query Windows for its edition, host RAM, and battery state.
+/// All fields are best effort.
 #[cfg(target_os = "linux")]
-fn windows_host_info() -> (Option<String>, Option<String>, Option<BatteryInfo>) {
+#[derive(Default)]
+struct WindowsHostInfo {
+    edition: Option<String>,
+    version: Option<String>,
+    ram: Option<MemInfo>,
+    battery: Option<BatteryInfo>,
+}
+
+/// Host RAM in WSL: prefer the sum of installed memory modules and fall back
+/// to Windows' visible physical memory. Availability comes from Windows'
+/// free physical memory.
+#[cfg(target_os = "linux")]
+fn host_ram_info(
+    installed_bytes: Option<u64>,
+    visible_kb: Option<u64>,
+    free_kb: Option<u64>,
+) -> Option<MemInfo> {
+    let total = installed_bytes
+        .filter(|bytes| *bytes > 0)
+        .or_else(|| visible_kb.map(|kb| kb.saturating_mul(1024)))
+        .filter(|bytes| *bytes > 0)?;
+    let available = free_kb.map(|kb| kb.saturating_mul(1024).min(total));
+    Some(MemInfo {
+        total,
+        available,
+        usable: None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+struct HostTemperature {
+    hardware: String,
+    name: String,
+    value: f64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct HostTemperatures {
+    cpu: Vec<HostTemperature>,
+    gpus: Vec<HostTemperature>,
+    disks: Vec<HostTemperature>,
+    drive_models: Vec<(String, String)>,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_host_temperature_output(out: &str) -> HostTemperatures {
+    let mut temps = HostTemperatures::default();
+    for line in out.lines() {
+        let parts: Vec<&str> = line.split('|').collect();
+        match parts.as_slice() {
+            ["temp", category, hardware, sensor, value] => {
+                let Ok(value) = value.trim().replace(',', ".").parse::<f64>() else {
+                    continue;
+                };
+                if !value.is_finite() || !(-40.0..=150.0).contains(&value) {
+                    continue;
+                }
+                let sensor = HostTemperature {
+                    hardware: hardware.trim().to_string(),
+                    name: sensor.trim().to_string(),
+                    value,
+                };
+                match category.trim() {
+                    "cpu" => temps.cpu.push(sensor),
+                    "gpu" => temps.gpus.push(sensor),
+                    "disk" => temps.disks.push(sensor),
+                    _ => {}
+                }
+            }
+            ["drive", letter, model] => {
+                let letter = letter.trim();
+                let model = model.trim();
+                if !letter.is_empty() && !model.is_empty() {
+                    temps
+                        .drive_models
+                        .push((letter.to_string(), model.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    temps
+}
+
+#[cfg(target_os = "linux")]
+fn windows_temperatures() -> HostTemperatures {
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$script:diskTempSeen = $false
+function Emit-Temp($id, $hardware, $name, $value) {
+  if ($null -eq $value) { return }
+  $text = ([string]$value).Trim()
+  if ($text -eq '' -or $text -eq 'NaN') { return }
+  $lower = ([string]$id).ToLower()
+  $category = 'other'
+  if ($lower.StartsWith('/amdcpu/') -or $lower.StartsWith('/intelcpu/') -or $lower.StartsWith('/cpu/') -or $lower -eq 'acpi') { $category = 'cpu' }
+  elseif ($lower.StartsWith('/gpu-') -or $lower.StartsWith('/gpu/')) { $category = 'gpu' }
+  elseif ($lower.StartsWith('/hdd/') -or $lower.StartsWith('/nvme/') -or $lower.StartsWith('/ssd/') -or $lower.StartsWith('/storage/')) { $category = 'disk'; $script:diskTempSeen = $true }
+  if ($category -ne 'other') {
+    'temp|' + $category + '|' + (([string]$hardware) -replace '\|',' ') + '|' + (([string]$name) -replace '\|',' ') + '|' + $text
+  }
+}
+function Walk-Lhm($node, $hardware) {
+  if ($null -eq $node) { return }
+  $hw = $hardware
+  if ([string]$node.HardwareId -ne '') { $hw = [string]$node.Text }
+  $sid = [string]$node.SensorId
+  if ($sid -ne '' -and [string]$node.Type -eq 'Temperature') {
+    $text = ''
+    $raw = ([string]$node.RawValue).Trim()
+    if ($raw -ne '' -and $raw -ne 'NaN') { $text = $raw }
+    else {
+      $m = [regex]::Match([string]$node.Value, '-?[0-9]+([.,][0-9]+)?')
+      if ($m.Success) { $text = $m.Value }
+    }
+    if ($text -ne '') {
+      $parsed = 0.0
+      if ([double]::TryParse(($text -replace ',','.'), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$parsed)) {
+        Emit-Temp $sid $hw ([string]$node.Text) $parsed
+      }
+    }
+  }
+  foreach ($child in @($node.Children)) { Walk-Lhm $child $hw }
+}
+$portOpen = $false
+try {
+  $client = New-Object System.Net.Sockets.TcpClient
+  $async = $client.BeginConnect('127.0.0.1', 8085, $null, $null)
+  if ($async.AsyncWaitHandle.WaitOne(100)) { $client.EndConnect($async); $portOpen = $true }
+  $client.Close()
+} catch {}
+if ($portOpen) {
+  try {
+    $data = Invoke-RestMethod -Uri 'http://127.0.0.1:8085/data.json' -TimeoutSec 2 -ErrorAction Stop
+    Walk-Lhm $data ''
+  } catch {}
+}
+foreach ($ns in @('root/LibreHardwareMonitor', 'root/OpenHardwareMonitor')) {
+  $hw = @{}
+  Get-CimInstance -Namespace $ns -ClassName Hardware -ErrorAction SilentlyContinue | ForEach-Object { $hw[$_.Identifier] = [string]$_.Name }
+  Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction SilentlyContinue | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Value -ne $null } | ForEach-Object {
+    $hardware = $hw[$_.Parent]
+    if (-not $hardware) { $hardware = [string]$_.Parent }
+    Emit-Temp ([string]$_.Identifier) $hardware ([string]$_.Name) ([double]$_.Value)
+  }
+}
+Get-CimInstance -Namespace root/WMI -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | ForEach-Object {
+  if ($_.CurrentTemperature -gt 0) {
+    $c = [math]::Round(([double]$_.CurrentTemperature / 10.0) - 273.15, 1)
+    Emit-Temp 'acpi' ([string]$_.InstanceName) 'Thermal Zone' $c
+  }
+}
+if (-not $script:diskTempSeen) {
+  Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
+    $disk = $_
+    $rel = $disk | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+    if ($rel -and $rel.Temperature -and $rel.Temperature -gt 0) {
+      Emit-Temp ('/hdd/' + [string]$disk.FriendlyName) ([string]$disk.FriendlyName) 'Temperature' ([double]$rel.Temperature)
+    }
+  }
+}
+if ($script:diskTempSeen) {
+  $pmap = @{}
+  $models = @{}
+  Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue | ForEach-Object { $models[$_.DeviceID] = [string]$_.Model }
+  Get-CimInstance -ClassName Win32_DiskDriveToDiskPartition -ErrorAction SilentlyContinue | ForEach-Object { $pmap[$_.Dependent.DeviceID] = $_.Antecedent.DeviceID }
+  Get-CimInstance -ClassName Win32_LogicalDiskToPartition -ErrorAction SilentlyContinue | ForEach-Object {
+    $disk = $pmap[$_.Antecedent.DeviceID]
+    $model = if ($disk) { $models[$disk] } else { $null }
+    if ($model) { 'drive|' + [string]$_.Dependent.DeviceID + '|' + $model }
+  }
+}
+exit 0
+"#;
+    cmd_output(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+    )
+    .map(|out| parse_host_temperature_output(&out))
+    .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn select_host_cpu_temperature(sensors: &[HostTemperature]) -> Option<f64> {
+    const PREFERRED: &[&str] = &[
+        "Core (Tdie)",
+        "Core (Tctl/Tdie)",
+        "Core (Tctl)",
+        "CPU Package",
+        "Package",
+        "Tdie",
+        "Tctl",
+        "Package id 0",
+        "Thermal Zone",
+    ];
+    for preferred in PREFERRED {
+        if let Some(sensor) = sensors
+            .iter()
+            .find(|sensor| sensor.name.eq_ignore_ascii_case(preferred))
+        {
+            return Some(sensor.value);
+        }
+    }
+    sensors
+        .iter()
+        .filter(|sensor| !sensor.name.to_lowercase().contains("distance to tjmax"))
+        .map(|sensor| sensor.value)
+        .reduce(f64::max)
+}
+
+#[cfg(target_os = "linux")]
+fn normalize_disk_model(model: &str) -> String {
+    let mut lower = model.trim().to_lowercase();
+    for suffix in [" usb device", " scsi disk device"] {
+        if let Some(stripped) = lower.strip_suffix(suffix) {
+            lower = stripped.trim_end().to_string();
+        }
+    }
+    lower
+}
+
+#[cfg(target_os = "linux")]
+fn disk_models_match(left: &str, right: &str) -> bool {
+    let left = normalize_disk_model(left);
+    let right = normalize_disk_model(right);
+    !left.is_empty()
+        && !right.is_empty()
+        && (left == right || left.contains(&right) || right.contains(&left))
+}
+
+#[cfg(target_os = "linux")]
+fn host_gpu_temperature(sensors: &[HostTemperature], gpu_name: &str) -> Option<f64> {
+    let matching: Vec<&HostTemperature> = sensors
+        .iter()
+        .filter(|sensor| {
+            let hardware = sensor.hardware.to_lowercase();
+            let gpu = gpu_name.to_lowercase();
+            !hardware.is_empty()
+                && !gpu.is_empty()
+                && (hardware.contains(&gpu) || gpu.contains(&hardware))
+        })
+        .collect();
+    if let Some(sensor) = matching
+        .iter()
+        .find(|sensor| sensor.name.to_lowercase().contains("core"))
+    {
+        return Some(sensor.value);
+    }
+    matching.iter().map(|sensor| sensor.value).reduce(f64::max)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_host_gpu_temperatures(gpus: &mut [Gpu], host: &HostTemperatures) {
+    for gpu in gpus.iter_mut().filter(|gpu| gpu.temperature_c.is_none()) {
+        if let Some(temp) = host_gpu_temperature(&host.gpus, &gpu.name) {
+            gpu.temperature_c = Some(temp);
+        }
+    }
+    for gpu in gpus.iter_mut().filter(|gpu| gpu.temperature_c.is_none()) {
+        if let Some(sensor) = host.gpus.first() {
+            gpu.temperature_c = Some(sensor.value);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_host_disk_temperatures(disks: &mut [DiskInfo], host: &HostTemperatures) {
+    for disk in disks.iter_mut().filter(|disk| disk.temperature_c.is_none()) {
+        let Some((_, model)) = host
+            .drive_models
+            .iter()
+            .find(|(letter, _)| letter.eq_ignore_ascii_case(&disk.name))
+        else {
+            continue;
+        };
+        let temps = host
+            .disks
+            .iter()
+            .filter(|sensor| disk_models_match(&sensor.hardware, model))
+            .map(|sensor| sensor.value);
+        disk.temperature_c = temps.reduce(f64::max);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn windows_host_info() -> WindowsHostInfo {
     let script = concat!(
         "$os = Get-CimInstance Win32_OperatingSystem; ",
         "'edition|' + $os.Caption; ",
         "'version|' + $os.Version; ",
+        "'mem_visible|' + $os.TotalVisibleMemorySize; ",
+        "'mem_free|' + $os.FreePhysicalMemory; ",
+        "$mem = (Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | Measure-Object -Property Capacity -Sum).Sum; ",
+        "if ($mem) { 'mem_installed|' + $mem }; ",
         "$b = Get-CimInstance -Namespace root/WMI -ClassName BatteryStatus -ErrorAction SilentlyContinue | ",
         "Where-Object { $_.Active -eq $true -and $_.Discharging -eq $true } | Select-Object -First 1; ",
         "if ($b -and $b.FullChargedCapacity -gt 0) { ",
@@ -462,6 +788,9 @@ fn windows_host_info() -> (Option<String>, Option<String>, Option<BatteryInfo>) 
     let mut edition = None;
     let mut version = None;
     let mut battery = None;
+    let mut mem_installed = None;
+    let mut mem_visible_kb = None;
+    let mut mem_free_kb = None;
 
     if let Some(out) = cmd_output(
         "powershell.exe",
@@ -484,6 +813,15 @@ fn windows_host_info() -> (Option<String>, Option<String>, Option<BatteryInfo>) 
                     if !value.is_empty() {
                         version = Some(value.to_string());
                     }
+                }
+                "mem_installed" => {
+                    mem_installed = value.trim().parse::<u64>().ok();
+                }
+                "mem_visible" => {
+                    mem_visible_kb = value.trim().parse::<u64>().ok();
+                }
+                "mem_free" => {
+                    mem_free_kb = value.trim().parse::<u64>().ok();
                 }
                 "battery" => {
                     let mut parts = value.split('|');
@@ -512,7 +850,12 @@ fn windows_host_info() -> (Option<String>, Option<String>, Option<BatteryInfo>) 
     if edition.is_none() {
         edition = windows_edition_fallback();
     }
-    (edition, version, battery)
+    WindowsHostInfo {
+        edition,
+        version,
+        ram: host_ram_info(mem_installed, mem_visible_kb, mem_free_kb),
+        battery,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -538,7 +881,200 @@ fn windows_edition_fallback() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn cpu_linux() -> CpuInfo {
+fn parse_temp_millidegrees(raw: &str) -> Option<f64> {
+    let value = raw.trim().parse::<f64>().ok()?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    let celsius = value / 1000.0;
+    if (-40.0..=150.0).contains(&celsius) {
+        Some(celsius)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_temp_file(path: &std::path::Path) -> Option<f64> {
+    parse_temp_millidegrees(&read_trim(&path.to_string_lossy())?)
+}
+
+#[cfg(target_os = "linux")]
+fn hwmon_primary_temp(dir: &std::path::Path) -> Option<f64> {
+    if let Some(temp) = read_temp_file(&dir.join("temp1_input")) {
+        return Some(temp);
+    }
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.starts_with("temp") && name.ends_with("_input"))
+                .unwrap_or(false)
+        })
+        .collect();
+    paths.sort();
+    paths.iter().find_map(|path| read_temp_file(path))
+}
+
+#[cfg(target_os = "linux")]
+fn hwmon_dirs() -> Vec<(String, std::path::PathBuf)> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(String, std::path::PathBuf)> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .map(|path| {
+            let name = read_trim(&path.join("name").to_string_lossy())
+                .unwrap_or_default()
+                .to_lowercase();
+            (name, path)
+        })
+        .collect();
+    dirs.sort_by(|left, right| left.1.cmp(&right.1));
+    dirs
+}
+
+#[cfg(target_os = "linux")]
+fn thermal_zone_cpu_temp() -> Option<f64> {
+    let entries = std::fs::read_dir("/sys/class/thermal").ok()?;
+    let mut temps = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.starts_with("thermal_zone"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let zone_type = read_trim(&path.join("type").to_string_lossy())
+            .unwrap_or_default()
+            .to_lowercase();
+        if zone_type.contains("cpu")
+            || zone_type.contains("x86_pkg")
+            || zone_type.contains("soc_thermal")
+            || zone_type == "acpitz"
+        {
+            if let Some(temp) = read_temp_file(&path.join("temp")) {
+                temps.push(temp);
+            }
+        }
+    }
+    temps.into_iter().reduce(f64::max)
+}
+
+#[cfg(target_os = "linux")]
+fn cpu_temperature_linux() -> Option<f64> {
+    let mut temps = Vec::new();
+    for (name, dir) in hwmon_dirs() {
+        let is_cpu = name.contains("cpu")
+            || matches!(
+                name.as_str(),
+                "coretemp" | "k10temp" | "zenpower" | "soc_thermal" | "acpitz"
+            );
+        if is_cpu {
+            if let Some(temp) = hwmon_primary_temp(&dir) {
+                temps.push(temp);
+            }
+        }
+    }
+    temps
+        .into_iter()
+        .reduce(f64::max)
+        .or_else(thermal_zone_cpu_temp)
+}
+
+#[cfg(target_os = "linux")]
+fn disk_temperature_linux(source: &str) -> Option<f64> {
+    if !source.starts_with("/dev/") {
+        return None;
+    }
+    let name = source.rsplit('/').next()?;
+    let base = base_block_name(name).unwrap_or_else(|| name.to_string());
+    let direct = format!("/sys/class/block/{base}/device/hwmon");
+    if let Ok(entries) = std::fs::read_dir(&direct) {
+        let mut dirs: Vec<std::path::PathBuf> =
+            entries.flatten().map(|entry| entry.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            if let Some(temp) = hwmon_primary_temp(&dir) {
+                return Some(temp);
+            }
+        }
+    }
+    let target = std::fs::canonicalize(format!("/sys/class/block/{base}/device")).ok();
+    for (name, dir) in hwmon_dirs() {
+        if !matches!(name.as_str(), "drivetemp" | "nvme") {
+            continue;
+        }
+        let device = std::fs::canonicalize(dir.join("device")).ok();
+        let matches = device
+            .as_ref()
+            .map(|device| {
+                target
+                    .as_ref()
+                    .map(|target| target == device)
+                    .unwrap_or(false)
+                    || device.to_string_lossy().contains(&format!("/block/{base}"))
+                    || device
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(|name| base.starts_with(name))
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if matches {
+            if let Some(temp) = hwmon_primary_temp(&dir) {
+                return Some(temp);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn apply_gpu_temperatures_linux(gpus: &mut [Gpu]) {
+    let sensors: Vec<(String, f64)> = hwmon_dirs()
+        .into_iter()
+        .filter_map(|(name, dir)| {
+            if matches!(name.as_str(), "amdgpu" | "radeon" | "nouveau" | "i915") {
+                hwmon_primary_temp(&dir).map(|temp| (name, temp))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (sensor, temp) in sensors {
+        let matched = match sensor.as_str() {
+            "amdgpu" | "radeon" => gpus.iter_mut().find(|gpu| {
+                gpu.temperature_c.is_none() && {
+                    let name = gpu.name.to_lowercase();
+                    name.contains("amd") || name.contains("radeon")
+                }
+            }),
+            "nouveau" => gpus.iter_mut().find(|gpu| {
+                gpu.temperature_c.is_none() && gpu.name.to_lowercase().contains("nvidia")
+            }),
+            "i915" => gpus.iter_mut().find(|gpu| {
+                gpu.temperature_c.is_none() && gpu.name.to_lowercase().contains("intel")
+            }),
+            _ => None,
+        };
+        if let Some(gpu) = matched {
+            gpu.temperature_c = Some(temp);
+        } else if let Some(gpu) = gpus.iter_mut().find(|gpu| gpu.temperature_c.is_none()) {
+            gpu.temperature_c = Some(temp);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cpu_linux(temperatures: bool) -> CpuInfo {
     let cpuinfo = read_file("/proc/cpuinfo").unwrap_or_default();
     let model = cpu_model_linux(&cpuinfo)
         .or_else(|| read_trim("/proc/device-tree/model").map(|m| m.trim_matches('\0').to_string()))
@@ -548,6 +1084,11 @@ fn cpu_linux() -> CpuInfo {
         model,
         cores: physical_cores_linux(&cpuinfo),
         threads: count_cpus_linux(&cpuinfo),
+        temperature_c: if temperatures {
+            cpu_temperature_linux()
+        } else {
+            None
+        },
     }
 }
 
@@ -670,7 +1211,11 @@ fn ram_linux() -> Option<MemInfo> {
         let cached = meminfo_bytes(&content, "Cached").unwrap_or(0);
         Some(free + buffers + cached)
     });
-    Some(MemInfo { total, available })
+    Some(MemInfo {
+        total,
+        available,
+        usable: None,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -721,6 +1266,7 @@ fn gpus_linux(is_wsl: bool) -> Vec<Gpu> {
         if gpus.is_empty() {
             gpus = windows_gpus();
         }
+        apply_gpu_temperatures_linux(&mut gpus);
         return gpus;
     }
 
@@ -744,10 +1290,16 @@ fn gpus_linux(is_wsl: bool) -> Vec<Gpu> {
                 None => Vram::Unknown,
             };
             let driver = linux_driver_for_device(&dir, &lower, mesa.as_deref());
-            gpus.push(Gpu { name, vram, driver });
+            gpus.push(Gpu {
+                name,
+                vram,
+                driver,
+                temperature_c: None,
+            });
         }
     }
 
+    apply_gpu_temperatures_linux(&mut gpus);
     gpus
 }
 
@@ -773,7 +1325,7 @@ fn nvidia_gpus() -> Vec<Gpu> {
     let Some(out) = cmd_output(
         "nvidia-smi",
         &[
-            "--query-gpu=name,memory.used,memory.total,driver_version",
+            "--query-gpu=name,memory.used,memory.total,driver_version,temperature.gpu",
             "--format=csv,noheader,nounits",
         ],
     ) else {
@@ -808,13 +1360,13 @@ fn nvidia_cuda_version() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn parse_nvidia_line(line: &str, cuda: Option<&str>) -> Option<Gpu> {
-    // Query order: name, memory.used, memory.total, driver_version.
+    // Query order: name, memory.used, memory.total, driver_version, temperature.gpu.
     // rsplitn reverses that, so a GPU name containing a comma cannot break it.
-    let parts: Vec<&str> = line.rsplitn(4, ',').map(str::trim).collect();
-    if parts.len() != 4 {
+    let parts: Vec<&str> = line.rsplitn(5, ',').map(str::trim).collect();
+    if parts.len() != 5 {
         return None;
     }
-    let name = parts[3];
+    let name = parts[4];
     if name.is_empty() {
         return None;
     }
@@ -826,8 +1378,8 @@ fn parse_nvidia_line(line: &str, cuda: Option<&str>) -> Option<Gpu> {
             .filter(|mib| mib.is_finite() && *mib >= 0.0)
             .map(|mib| (mib * 1024.0 * 1024.0) as u64)
     };
-    let total = to_bytes(parts[1]).filter(|total| *total > 0);
-    let used = to_bytes(parts[2]);
+    let total = to_bytes(parts[2]).filter(|total| *total > 0);
+    let used = to_bytes(parts[3]);
     let vram = match (used, total) {
         (Some(used), Some(total)) => Vram::UsedTotal {
             used: used.min(total),
@@ -837,7 +1389,11 @@ fn parse_nvidia_line(line: &str, cuda: Option<&str>) -> Option<Gpu> {
         _ => Vram::Unknown,
     };
 
-    let driver_version = parts[0];
+    let temperature_c = parts[0]
+        .parse::<f64>()
+        .ok()
+        .filter(|temp| temp.is_finite() && (-40.0..=150.0).contains(temp));
+    let driver_version = parts[1];
     let driver = match (driver_version.is_empty(), cuda) {
         (false, Some(cuda)) => Some(format!("{driver_version} (CUDA {cuda})")),
         (false, None) => Some(driver_version.to_string()),
@@ -849,6 +1405,7 @@ fn parse_nvidia_line(line: &str, cuda: Option<&str>) -> Option<Gpu> {
         name: name.to_string(),
         vram,
         driver,
+        temperature_c,
     })
 }
 
@@ -1016,7 +1573,12 @@ fn gpus_from_sysfs(mesa: Option<&str>) -> Vec<Gpu> {
             None => Vram::Unknown,
         };
         let driver = linux_driver_for_device(&dir, &name.to_lowercase(), mesa);
-        gpus.push(Gpu { name, vram, driver });
+        gpus.push(Gpu {
+            name,
+            vram,
+            driver,
+            temperature_c: None,
+        });
     }
     gpus
 }
@@ -1054,6 +1616,7 @@ fn parse_windows_gpu_line(line: &str) -> Option<Gpu> {
         name: name.to_string(),
         vram: Vram::Unknown,
         driver,
+        temperature_c: None,
     })
 }
 
@@ -1138,7 +1701,7 @@ fn battery_linux() -> Option<BatteryInfo> {
 }
 
 #[cfg(target_os = "linux")]
-fn disks_linux() -> Vec<DiskInfo> {
+fn disks_linux(temperatures: bool) -> Vec<DiskInfo> {
     use std::collections::BTreeSet;
 
     struct DfRow {
@@ -1195,6 +1758,11 @@ fn disks_linux() -> Vec<DiskInfo> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
 
     for row in rows {
+        let temperature_c = if temperatures {
+            disk_temperature_linux(&row.source)
+        } else {
+            None
+        };
         // The distro disk is the root filesystem and always goes first.
         if row.mount == "/" {
             if root.is_none() {
@@ -1211,6 +1779,7 @@ fn disks_linux() -> Vec<DiskInfo> {
                     kind,
                     total: row.total,
                     used: row.used,
+                    temperature_c,
                 });
             }
             continue;
@@ -1225,6 +1794,7 @@ fn disks_linux() -> Vec<DiskInfo> {
                     kind: "Windows".to_string(),
                     total: row.total,
                     used: row.used,
+                    temperature_c,
                 });
             }
             continue;
@@ -1241,6 +1811,7 @@ fn disks_linux() -> Vec<DiskInfo> {
                     kind: disk_kind(&row.source),
                     total: row.total,
                     used: row.used,
+                    temperature_c,
                 });
             }
             continue;
@@ -1259,6 +1830,7 @@ fn disks_linux() -> Vec<DiskInfo> {
                     kind,
                     total: row.total,
                     used: row.used,
+                    temperature_c,
                 });
             }
         }
@@ -1459,6 +2031,7 @@ fn macos_cpu() -> CpuInfo {
         model,
         cores,
         threads,
+        temperature_c: None,
     }
 }
 
@@ -1471,6 +2044,7 @@ fn macos_ram() -> Option<MemInfo> {
     Some(MemInfo {
         total,
         available: macos_available_memory().map(|available| available.min(total)),
+        usable: None,
     })
 }
 
@@ -1557,6 +2131,7 @@ fn macos_gpus() -> Vec<Gpu> {
                     name: name.to_string(),
                     vram: Vram::Unknown,
                     driver: None,
+                    temperature_c: None,
                 });
             }
             continue;
@@ -1656,6 +2231,7 @@ fn disks_macos() -> Vec<DiskInfo> {
                 kind: "Disk".to_string(),
                 total,
                 used,
+                temperature_c: None,
             })
             .into_iter()
             .collect();
@@ -1687,6 +2263,7 @@ fn disks_macos() -> Vec<DiskInfo> {
                 kind: kind.to_string(),
                 total,
                 used: total - free,
+                temperature_c: None,
             }];
         }
     }
@@ -1697,6 +2274,7 @@ fn disks_macos() -> Vec<DiskInfo> {
             kind: kind.to_string(),
             total,
             used,
+            temperature_c: None,
         })
         .into_iter()
         .collect()
@@ -1757,6 +2335,7 @@ fn collect_other(info: &mut SystemInfo) {
         threads: std::thread::available_parallelism()
             .ok()
             .map(|n| n.get() as u64),
+        temperature_c: None,
     };
 }
 
@@ -1796,12 +2375,13 @@ mod tests {
     #[test]
     fn parses_nvidia_line_with_driver_and_cuda() {
         let gpu = parse_nvidia_line(
-            "NVIDIA GeForce RTX 5060 Ti, 12565, 16311, 590.44.01",
+            "NVIDIA GeForce RTX 5060 Ti, 12565, 16311, 590.44.01, 76",
             Some("13.0"),
         )
         .expect("gpu");
         assert_eq!(gpu.name, "NVIDIA GeForce RTX 5060 Ti");
         assert_eq!(gpu.driver.as_deref(), Some("590.44.01 (CUDA 13.0)"));
+        assert_eq!(gpu.temperature_c, Some(76.0));
         match gpu.vram {
             Vram::UsedTotal { used, total } => {
                 assert_eq!(total, 16_311u64 * 1024 * 1024);
@@ -1812,10 +2392,70 @@ mod tests {
     }
 
     #[test]
+    fn parses_millidegree_temperatures() {
+        assert_eq!(parse_temp_millidegrees("55000"), Some(55.0));
+        assert_eq!(parse_temp_millidegrees("0"), None);
+        assert_eq!(parse_temp_millidegrees("abc"), None);
+        assert_eq!(parse_temp_millidegrees("500000"), None);
+    }
+
+    #[test]
     fn parses_windows_gpu_line() {
         let gpu = parse_windows_gpu_line("AMD Radeon(TM) Graphics|31.0.101.4502").expect("gpu");
         assert_eq!(gpu.name, "AMD Radeon(TM) Graphics");
         assert_eq!(gpu.driver.as_deref(), Some("31.0.101.4502"));
         assert!(parse_windows_gpu_line("Microsoft Basic Render Driver|10.0").is_none());
+    }
+
+    #[test]
+    fn host_ram_prefers_installed_memory() {
+        let ram = host_ram_info(
+            Some(64 * 1024 * 1024 * 1024),
+            Some(67_028_840),
+            Some(37_619_360),
+        )
+        .expect("ram");
+        assert_eq!(ram.total, 64 * 1024 * 1024 * 1024);
+        assert_eq!(ram.available, Some(37_619_360 * 1024));
+        assert_eq!(ram.usable, None);
+
+        let ram = host_ram_info(None, Some(4_000_000), None).expect("ram");
+        assert_eq!(ram.total, 4_000_000 * 1024);
+        assert_eq!(ram.available, None);
+        assert_eq!(ram.usable, None);
+        assert!(host_ram_info(None, None, None).is_none());
+    }
+
+    #[test]
+    fn parses_wsl_host_temperatures() {
+        let output = concat!(
+            "temp|cpu|AMD Ryzen|Core (Tctl)|60.0\n",
+            "temp|cpu|AMD Ryzen|Core (Tdie)|48,5\n",
+            "temp|cpu|AMD Ryzen|Distance to TjMax|20.0\n",
+            "temp|gpu|AMD Radeon|GPU Core|51.0\n",
+            "temp|disk|WD Ext HDD 1021|Temperature|35.0\n",
+            "drive|F:|WD Ext HDD 1021 USB Device\n"
+        );
+        let host = parse_host_temperature_output(output);
+        assert_eq!(select_host_cpu_temperature(&host.cpu), Some(48.5));
+
+        let mut gpus = vec![Gpu {
+            name: "AMD Radeon".to_string(),
+            vram: Vram::Unknown,
+            driver: None,
+            temperature_c: None,
+        }];
+        apply_host_gpu_temperatures(&mut gpus, &host);
+        assert_eq!(gpus[0].temperature_c, Some(51.0));
+
+        let mut disks = vec![DiskInfo {
+            name: "F:".to_string(),
+            kind: "Windows".to_string(),
+            total: 100,
+            used: 10,
+            temperature_c: None,
+        }];
+        apply_host_disk_temperatures(&mut disks, &host);
+        assert_eq!(disks[0].temperature_c, Some(35.0));
     }
 }

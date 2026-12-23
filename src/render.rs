@@ -12,6 +12,8 @@ const BOLD: &str = "\x1b[1m";
 const GREEN: &str = "\x1b[38;5;34m";
 /// Gray used for dividers, tree glyphs and the available part of meters.
 const GRAY: &str = "\x1b[38;5;240m";
+/// Red used for the part of the RAM meter not usable by WSL.
+const RED: &str = "\x1b[38;5;196m";
 
 const TITLE: &str = "manzfetch";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -69,6 +71,10 @@ impl Theme {
 
     fn green(&self, text: &str) -> String {
         self.wrap(GREEN, text)
+    }
+
+    fn red(&self, text: &str) -> String {
+        self.wrap(RED, text)
     }
 }
 
@@ -246,19 +252,84 @@ impl Row {
     }
 }
 
-/// Render the complete fetch output. When `logo` is `None` only the
-/// information column is printed.
-pub fn render(info: &SystemInfo, logo: Option<&Logo>, small: bool, color: bool) -> String {
+/// Available presentation modes, from widest to narrowest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Normal,
+    Small,
+    NoLogo,
+    Compact,
+}
+
+const COMPACT_DEFAULT_WIDTH: usize = 40;
+
+fn title_line(theme: &Theme) -> String {
+    if theme.enabled {
+        format!(
+            "{} {} - {}",
+            theme.accent_bold(TITLE),
+            theme.gray(VERSION),
+            theme.gray(SITE)
+        )
+    } else {
+        format!("{TITLE} {VERSION} - {SITE}")
+    }
+}
+
+fn output_width(output: &str) -> usize {
+    output
+        .lines()
+        .map(visible_ansi_width)
+        .max()
+        .unwrap_or_default()
+}
+
+/// Pick the widest layout that fits in `width` columns, ending in compact mode.
+pub fn choose_layout(info: &SystemInfo, logo: Option<&Logo>, color: bool, width: usize) -> Layout {
+    if width == 0 {
+        return Layout::Normal;
+    }
+    let fits =
+        |layout: Layout| output_width(&render(info, logo, layout, color, Some(width))) <= width;
+    if fits(Layout::Normal) {
+        return Layout::Normal;
+    }
+    if logo.and_then(|logo| logo.small.as_ref()).is_some() && fits(Layout::Small) {
+        return Layout::Small;
+    }
+    if fits(Layout::NoLogo) {
+        return Layout::NoLogo;
+    }
+    Layout::Compact
+}
+
+/// Render the complete fetch output. `compact` ignores the logo and renders
+/// every field as a single two-column table wrapped to the available width.
+pub fn render(
+    info: &SystemInfo,
+    logo: Option<&Logo>,
+    layout: Layout,
+    color: bool,
+    width: Option<usize>,
+) -> String {
+    if layout == Layout::Compact {
+        return render_compact(
+            info,
+            &Theme::plain(color),
+            width.unwrap_or(COMPACT_DEFAULT_WIDTH),
+        );
+    }
+
     let (theme, art) = match logo {
-        Some(logo) => {
-            let art = if small {
+        Some(logo) if layout != Layout::NoLogo => {
+            let art = if layout == Layout::Small {
                 logo.small.as_ref().unwrap_or(&logo.full)
             } else {
                 &logo.full
             };
             (Theme::new(color, art), Some(art))
         }
-        None => (Theme::plain(color), None),
+        _ => (Theme::plain(color), None),
     };
 
     let right = build_right(info, &theme);
@@ -311,17 +382,7 @@ struct Fieldset {
 
 fn build_right(info: &SystemInfo, theme: &Theme) -> Vec<String> {
     let mut lines = Vec::new();
-
-    if theme.enabled {
-        lines.push(format!(
-            "{} {} - {}",
-            theme.accent_bold(TITLE),
-            theme.gray(VERSION),
-            theme.gray(SITE)
-        ));
-    } else {
-        lines.push(format!("{TITLE} {VERSION} - {SITE}"));
-    }
+    lines.push(title_line(theme));
     lines.push(String::new());
 
     let fieldsets = build_fieldsets(info, theme);
@@ -426,6 +487,100 @@ fn render_row(row: &Row, label_width: usize, theme: &Theme) -> String {
     }
 }
 
+fn compact_disk_value(disk: &DiskInfo, theme: &Theme) -> String {
+    let percent = if disk.total == 0 {
+        0.0
+    } else {
+        (disk.used.min(disk.total) as f64 / disk.total as f64 * 100.0).clamp(0.0, 100.0)
+    };
+    let (used_part, empty_part) = disk_meter_parts(disk.used, disk.total, DISK_METER_WIDTH);
+    let meter = format!("{}{}", theme.green(&used_part), theme.gray(&empty_part));
+    let name = if disk.kind == "Windows" {
+        disk.name.clone()
+    } else {
+        format!("{} {}", disk.name, theme.gray(&format!("[{}]", disk.kind)))
+    };
+    format!(
+        "{name}  {meter}  {}  {}{}",
+        format_bytes(disk.total),
+        theme.bold(&format!("{percent:>3.0}%")),
+        temperature_suffix(disk.temperature_c)
+    )
+}
+
+fn compact_rows(info: &SystemInfo, theme: &Theme) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    for fieldset in build_fieldsets(info, theme) {
+        if fieldset.title == "Disks" {
+            if info.disks.is_empty() {
+                rows.push(("Disk", "Unknown".to_string()));
+            } else {
+                for disk in &info.disks {
+                    rows.push(("Disk", compact_disk_value(disk, theme)));
+                }
+            }
+        } else {
+            for row in fieldset.rows {
+                if let Row::Field { label, value, .. } = row {
+                    rows.push((label, value));
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn render_compact(info: &SystemInfo, theme: &Theme, width: usize) -> String {
+    let width = width.max(1);
+    let mut out = String::new();
+    for line in wrap_styled(&title_line(theme), width) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+
+    let rows = compact_rows(info, theme);
+    let label_width = rows
+        .iter()
+        .map(|(label, _)| label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let gap = 2;
+
+    if width < label_width + gap + 8 {
+        let indent = if width >= 2 { "  " } else { "" };
+        let value_width = width.saturating_sub(indent.len()).max(1);
+        for (label, value) in rows {
+            out.push_str(&theme.accent_bold(label));
+            out.push('\n');
+            for line in wrap_styled(&value, value_width) {
+                out.push_str(indent);
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+    } else {
+        let value_width = width - label_width - gap;
+        for (label, value) in rows {
+            let label_cell = format!(
+                "{}{}",
+                theme.accent_bold(label),
+                " ".repeat(label_width.saturating_sub(label.chars().count()))
+            );
+            for (index, line) in wrap_styled(&value, value_width).into_iter().enumerate() {
+                if index == 0 {
+                    out.push_str(&label_cell);
+                    out.push_str("  ");
+                } else {
+                    out.push_str(&" ".repeat(label_width + gap));
+                }
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 fn build_fieldsets(info: &SystemInfo, theme: &Theme) -> Vec<Fieldset> {
     vec![
         Fieldset {
@@ -488,7 +643,10 @@ fn resource_rows(info: &SystemInfo, theme: &Theme) -> Vec<Row> {
         ));
     } else {
         for gpu in &info.gpus {
-            rows.push(Row::main("GPU", gpu.name.clone()));
+            rows.push(Row::main(
+                "GPU",
+                with_temperature(gpu.name.clone(), gpu.temperature_c),
+            ));
             if let Some(driver) = &gpu.driver {
                 rows.push(Row::branch("Driver", driver.clone()));
             }
@@ -537,6 +695,18 @@ fn wsl_value(wsl: &WslInfo) -> String {
     }
 }
 
+/// Emoji + temperature suffix used in CPU, GPU and disk rows.
+fn temperature_suffix(temperature_c: Option<f64>) -> String {
+    temperature_c
+        .filter(|temperature| temperature.is_finite())
+        .map(|temperature| format!("  🌡 {temperature:.0}°C"))
+        .unwrap_or_default()
+}
+
+fn with_temperature(value: String, temperature_c: Option<f64>) -> String {
+    format!("{value}{}", temperature_suffix(temperature_c))
+}
+
 /// CPU model with cores/threads appended at the end of the same value.
 fn cpu_value(cpu: &CpuInfo) -> String {
     let cores = cpu.cores.map(|cores| {
@@ -557,9 +727,14 @@ fn cpu_value(cpu: &CpuInfo) -> String {
         (Some(cores), Some(threads)) => format!("{cores} / {threads}"),
         (Some(cores), None) => cores,
         (None, Some(threads)) => threads,
-        (None, None) => return cpu.model.clone(),
+        (None, None) => String::new(),
     };
-    format!("{} ({details})", cpu.model)
+    let value = if details.is_empty() {
+        cpu.model.clone()
+    } else {
+        format!("{} ({details})", cpu.model)
+    };
+    with_temperature(value, cpu.temperature_c)
 }
 
 fn ram_value(ram: Option<&MemInfo>, theme: &Theme) -> String {
@@ -570,7 +745,7 @@ fn ram_value(ram: Option<&MemInfo>, theme: &Theme) -> String {
         Some(available) => {
             let available = available.min(ram.total);
             let used = ram.total.saturating_sub(available);
-            meter_line(used, ram.total, theme)
+            meter_line_with_usable(used, ram.total, ram.usable, theme)
         }
         None => format!("{} (usage unavailable)", format_bytes(ram.total)),
     }
@@ -590,6 +765,10 @@ fn vram_value(vram: &Vram, theme: &Theme) -> String {
 
 /// Build one memory line: colored meter, percentage, used and total.
 fn meter_line(used: u64, total: u64, theme: &Theme) -> String {
+    meter_line_with_usable(used, total, None, theme)
+}
+
+fn meter_line_with_usable(used: u64, total: u64, usable: Option<u64>, theme: &Theme) -> String {
     let used = if total == 0 { 0 } else { used.min(total) };
     let percent = if total == 0 {
         0.0
@@ -598,7 +777,7 @@ fn meter_line(used: u64, total: u64, theme: &Theme) -> String {
     };
     format!(
         "{}  {}  {} / {}",
-        render_meter(used, total, theme),
+        render_meter_with_usable(used, total, usable, theme),
         theme.bold(&format!("{:>5.1}%", percent)),
         format_bytes(used),
         format_bytes(total)
@@ -648,6 +827,7 @@ fn disk_table(disks: &[DiskInfo], theme: &Theme) -> Vec<String> {
         meter_styled: String,
         total: String,
         pct_styled: String,
+        temp_plain: Option<String>,
     }
 
     fn make_entry(disk: &DiskInfo, theme: &Theme) -> Entry {
@@ -674,6 +854,10 @@ fn disk_table(disks: &[DiskInfo], theme: &Theme) -> Vec<String> {
             meter_styled,
             total: format_bytes(disk.total),
             pct_styled: theme.bold(&pct_plain),
+            temp_plain: disk
+                .temperature_c
+                .filter(|temperature| temperature.is_finite())
+                .map(|temperature| format!("🌡 {temperature:.0}°C")),
         }
     }
 
@@ -692,13 +876,31 @@ fn disk_table(disks: &[DiskInfo], theme: &Theme) -> Vec<String> {
         .map(|entry| entry.total.chars().count())
         .max()
         .unwrap_or(0);
+    let temp_width = entries
+        .iter()
+        .filter_map(|entry| entry.temp_plain.as_ref())
+        .map(|temp| temp.chars().count())
+        .max()
+        .unwrap_or(0);
+    let temp_column = |entry: &Entry| {
+        if temp_width == 0 {
+            String::new()
+        } else {
+            format!(
+                "  {:>width$}",
+                entry.temp_plain.as_deref().unwrap_or(""),
+                width = temp_width
+            )
+        }
+    };
 
     // Distro row: same layout as before (its own row with └─).
     let distro_label = format!("{}{}", theme.gray("└─ "), distro.name_styled);
     let distro_pad = " ".repeat(all_name_width.saturating_sub(distro.name_plain.chars().count()));
     let distro_total = format!("{:>width$}", distro.total, width = all_total_width);
+    let distro_temp = temp_column(distro);
     let mut lines = vec![format!(
-        "{distro_label}{distro_pad}  {}  {distro_total}  {}",
+        "{distro_label}{distro_pad}  {}  {distro_total}  {}{distro_temp}",
         distro.meter_styled, distro.pct_styled
     )];
 
@@ -717,7 +919,9 @@ fn disk_table(disks: &[DiskInfo], theme: &Theme) -> Vec<String> {
         .map(|entry| entry.total.chars().count())
         .max()
         .unwrap_or(0);
-    let cell_width = name_width + 2 + DISK_METER_WIDTH + 2 + total_width + 2 + 4;
+    let temp_column_width = if temp_width > 0 { 2 + temp_width } else { 0 };
+    let cell_width =
+        name_width + 2 + DISK_METER_WIDTH + 2 + total_width + 2 + 4 + temp_column_width;
     let columns = ((DISK_GRID_WIDTH + DISK_GRID_GAP) / (cell_width + DISK_GRID_GAP))
         .max(1)
         .min(rest.len());
@@ -727,8 +931,9 @@ fn disk_table(disks: &[DiskInfo], theme: &Theme) -> Vec<String> {
         .map(|entry| {
             let name_pad = " ".repeat(name_width.saturating_sub(entry.name_plain.chars().count()));
             let total_cell = format!("{:>width$}", entry.total, width = total_width);
+            let temp_cell = temp_column(entry);
             format!(
-                "{}{}  {}  {}  {}",
+                "{}{}  {}  {}  {}{temp_cell}",
                 entry.name_styled, name_pad, entry.meter_styled, total_cell, entry.pct_styled
             )
         })
@@ -790,6 +995,31 @@ fn render_meter(used: u64, total: u64, theme: &Theme) -> String {
     render_meter_fraction_width(meter_fraction(used, total), METER_WIDTH, theme)
 }
 
+/// Render a meter with an extra ceiling for usable memory (WSL guest RAM):
+/// green for used, gray for available within the ceiling and red for the
+/// background beyond it.
+fn render_meter_with_usable(used: u64, total: u64, usable: Option<u64>, theme: &Theme) -> String {
+    let used = if total == 0 { 0 } else { used.min(total) };
+    let Some(usable) = usable
+        .map(|limit| limit.min(total))
+        .filter(|limit| *limit < total)
+    else {
+        return render_meter(used, total, theme);
+    };
+    let (used_part, _) = meter_parts(meter_fraction(used, total), METER_WIDTH);
+    let green_cells = used_part.chars().count();
+    let usable_cells =
+        ((usable as f64 / total as f64 * METER_WIDTH as f64).round() as usize).min(METER_WIDTH);
+    let gray_cells = usable_cells.saturating_sub(green_cells);
+    let red_cells = METER_WIDTH.saturating_sub(green_cells + gray_cells);
+    format!(
+        "{}{}{}",
+        theme.green(&used_part),
+        theme.gray(&"░".repeat(gray_cells)),
+        theme.red(&"░".repeat(red_cells))
+    )
+}
+
 fn render_meter_fraction(fraction: f64, theme: &Theme) -> String {
     render_meter_fraction_width(fraction, METER_WIDTH, theme)
 }
@@ -844,6 +1074,94 @@ fn visible_width(line: &str) -> usize {
         i += ch.len_utf8();
     }
     width
+}
+
+/// Split styled text into characters carrying the active ANSI SGR state.
+fn styled_glyphs(text: &str) -> Vec<(char, String)> {
+    let mut glyphs = Vec::new();
+    let mut active = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            let mut sequence = String::from("\x1b[");
+            chars.next();
+            for next in chars.by_ref() {
+                sequence.push(next);
+                if ('\x40'..='\x7e').contains(&next) {
+                    break;
+                }
+            }
+            if sequence == RESET {
+                active.clear();
+            } else {
+                active.push_str(&sequence);
+            }
+            continue;
+        }
+        glyphs.push((ch, active.clone()));
+    }
+    glyphs
+}
+
+fn render_styled_glyphs(glyphs: &[(char, String)]) -> String {
+    let mut out = String::new();
+    let mut current = "";
+    for (ch, active) in glyphs {
+        if active.as_str() != current {
+            if !current.is_empty() {
+                out.push_str(RESET);
+            }
+            if !active.is_empty() {
+                out.push_str(active);
+            }
+            current = active.as_str();
+        }
+        out.push(*ch);
+    }
+    if !current.is_empty() {
+        out.push_str(RESET);
+    }
+    out
+}
+
+/// Word-wrap styled text to at most `width` visible characters per line,
+/// keeping ANSI styles active across line breaks.
+fn wrap_styled(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let glyphs = styled_glyphs(text);
+    if glyphs.is_empty() {
+        return vec![String::new()];
+    }
+
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while start < glyphs.len() {
+        while start < glyphs.len() && glyphs[start].0 == ' ' {
+            start += 1;
+        }
+        if start >= glyphs.len() {
+            break;
+        }
+        let max_end = (start + width).min(glyphs.len());
+        if max_end == glyphs.len() {
+            lines.push(render_styled_glyphs(&glyphs[start..]));
+            break;
+        }
+        let mut end = max_end;
+        if let Some(space) = (start..max_end).rev().find(|&index| glyphs[index].0 == ' ') {
+            if space > start {
+                end = space;
+            }
+        }
+        lines.push(render_styled_glyphs(&glyphs[start..end]));
+        start = end;
+    }
+
+    if lines.is_empty() {
+        vec![String::new()]
+    } else {
+        lines
+    }
 }
 
 /// Count visible characters in a rendered (ANSI-colored) line.
@@ -913,6 +1231,27 @@ mod tests {
     }
 
     #[test]
+    fn ram_meter_marks_wsl_unusable_part_red() {
+        let theme = plain_theme();
+        let bar = render_meter_with_usable(30, 100, Some(50), &theme);
+        assert_eq!(bar.chars().count(), METER_WIDTH);
+        assert_eq!(bar, format!("█████▍{}", "░".repeat(12)));
+
+        let bar = render_meter_with_usable(80, 100, Some(50), &theme);
+        assert_eq!(bar.chars().count(), METER_WIDTH);
+        assert_eq!(bar.matches('░').count(), 3);
+
+        let theme = Theme {
+            enabled: true,
+            accent: 4,
+        };
+        let bar = render_meter_with_usable(30, 100, Some(50), &theme);
+        assert!(bar.contains("\x1b[38;5;34m█████▍\x1b[0m"));
+        assert!(bar.contains("\x1b[38;5;240m░░░\x1b[0m"));
+        assert!(bar.contains("\x1b[38;5;196m░░░░░░░░░\x1b[0m"));
+    }
+
+    #[test]
     fn meter_line_clamps_used() {
         let theme = plain_theme();
         let line = meter_line(200, 100, &theme);
@@ -934,8 +1273,17 @@ mod tests {
             model: "CPU".to_string(),
             cores: Some(8),
             threads: Some(16),
+            temperature_c: None,
         };
         assert_eq!(cpu_value(&cpu), "CPU (8 cores / 16 threads)");
+
+        let cpu = CpuInfo {
+            model: "CPU".to_string(),
+            cores: Some(8),
+            threads: Some(16),
+            temperature_c: Some(54.6),
+        };
+        assert_eq!(cpu_value(&cpu), "CPU (8 cores / 16 threads)  🌡 55°C");
     }
 
     #[test]
@@ -951,6 +1299,7 @@ mod tests {
         let ram = |total: u64| MemInfo {
             total,
             available: None,
+            usable: None,
         };
 
         assert_eq!(gpu_tier_from_bytes(gib as f64), Tier::VeryLimited);
@@ -991,6 +1340,7 @@ mod tests {
             kind: kind.to_string(),
             total: total * gib,
             used: used * gib,
+            temperature_c: None,
         };
         let disks = vec![
             disk("Distro", "Virtual", 1000, 500),
@@ -1035,5 +1385,150 @@ mod tests {
         }
         assert!(lines[1].contains("C:") && lines[1].contains("D:"));
         assert!(lines[2].contains("E:") && lines[2].contains("F:"));
+    }
+
+    #[test]
+    fn disk_table_shows_temperatures() {
+        let theme = plain_theme();
+        let gib = 1024u64 * 1024 * 1024;
+        let disks = vec![
+            DiskInfo {
+                name: "Distro".to_string(),
+                kind: "Virtual".to_string(),
+                total: 1000 * gib,
+                used: 500 * gib,
+                temperature_c: Some(42.0),
+            },
+            DiskInfo {
+                name: "C:".to_string(),
+                kind: "Windows".to_string(),
+                total: 2000 * gib,
+                used: 1000 * gib,
+                temperature_c: Some(38.0),
+            },
+        ];
+        let lines = disk_table(&disks, &theme);
+        assert!(lines[0].contains("🌡 42°C"));
+        assert!(lines[1].contains("🌡 38°C"));
+    }
+
+    fn sample_info() -> SystemInfo {
+        let gib = 1024u64 * 1024 * 1024;
+        SystemInfo {
+            user: "manz".to_string(),
+            hostname: "DESKTOP-XXXX".to_string(),
+            os_edition: "Windows 10 Pro N".to_string(),
+            os_version: Some("10.0.19045.6466".to_string()),
+            os_id: "debian".to_string(),
+            os_like: vec!["debian".to_string()],
+            wsl: Some(WslInfo {
+                version: Some("3.0.5.0".to_string()),
+                wslg_version: Some("1.0.79".to_string()),
+                distro: "Debian GNU/Linux 13 (trixie)".to_string(),
+            }),
+            cpu: CpuInfo {
+                model: "AMD Ryzen 7 5800X 8-Core Processor".to_string(),
+                cores: Some(8),
+                threads: Some(16),
+                temperature_c: Some(55.4),
+            },
+            ram: Some(MemInfo {
+                total: 64 * gib,
+                available: Some(40 * gib),
+                usable: Some(32 * gib),
+            }),
+            gpus: vec![Gpu {
+                name: "NVIDIA GeForce RTX 5060 Ti".to_string(),
+                vram: Vram::UsedTotal {
+                    used: 12 * gib,
+                    total: 16 * gib,
+                },
+                driver: Some("621.14 (CUDA 13.5)".to_string()),
+                temperature_c: Some(76.0),
+            }],
+            kernel: "6.18.58.1-microsoft-standard-WSL2".to_string(),
+            uptime_secs: Some(240),
+            load5: Some(0.5),
+            shell: "fish 4.0.2".to_string(),
+            battery: None,
+            disks: vec![
+                DiskInfo {
+                    name: "Distro".to_string(),
+                    kind: "Virtual".to_string(),
+                    total: 1000 * gib,
+                    used: 920 * gib,
+                    temperature_c: None,
+                },
+                DiskInfo {
+                    name: "C:".to_string(),
+                    kind: "Windows".to_string(),
+                    total: 1000 * gib,
+                    used: 990 * gib,
+                    temperature_c: Some(42.0),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn wrap_styled_preserves_ansi_across_lines() {
+        let theme = Theme {
+            enabled: true,
+            accent: 4,
+        };
+        let lines = wrap_styled(&theme.green("hello world"), 6);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "\x1b[38;5;34mhello\x1b[0m");
+        assert_eq!(lines[1], "\x1b[38;5;34mworld\x1b[0m");
+    }
+
+    #[test]
+    fn compact_table_wraps_to_available_width() {
+        let info = sample_info();
+        for width in [24, 18] {
+            let output = render(&info, None, Layout::Compact, false, Some(width));
+            assert!(output.lines().all(|line| line.chars().count() <= width));
+            assert!(output.contains("User/Host"));
+            assert!(output.contains("CPU"));
+            assert!(output.contains("Disk"));
+            assert!(output.contains("C:"));
+            assert!(output.contains("🌡"));
+
+            let output = render(&info, None, Layout::Compact, true, Some(width));
+            assert!(output.lines().all(|line| visible_ansi_width(line) <= width));
+        }
+    }
+
+    #[test]
+    fn layout_choice_picks_widest_fitting_mode() {
+        let info = sample_info();
+        let logo = crate::logos::fallback();
+        let width_of =
+            |layout: Layout| output_width(&render(&info, Some(logo), layout, false, None));
+        let normal = width_of(Layout::Normal);
+        let small = width_of(Layout::Small);
+        let no_logo = width_of(Layout::NoLogo);
+
+        assert_eq!(
+            choose_layout(&info, Some(logo), false, normal),
+            Layout::Normal
+        );
+        if small < normal {
+            assert_eq!(
+                choose_layout(&info, Some(logo), false, small),
+                Layout::Small
+            );
+        }
+        if small > no_logo {
+            assert_eq!(
+                choose_layout(&info, Some(logo), false, no_logo),
+                Layout::NoLogo
+            );
+            assert_eq!(
+                choose_layout(&info, Some(logo), false, no_logo - 1),
+                Layout::Compact
+            );
+        }
+        assert_eq!(choose_layout(&info, Some(logo), false, 10), Layout::Compact);
     }
 }

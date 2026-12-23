@@ -1,6 +1,6 @@
-// ASCII art logos adapted from neofetch (https://github.com/dylanaraps/neofetch).
-// neofetch is distributed under the MIT License. Copyright (c) 2015-2020 Dylan Araps.
-// The `${cN}` markers are color placeholders resolved at render time.
+// ASCII art logos adapted from neofetch (https://github.com/dylanaraps/neofetch)
+// and fastfetch (https://github.com/fastfetch-cli/fastfetch), both under the MIT
+// License. The `${cN}` markers are color placeholders resolved at render time.
 
 pub struct LogoArt {
     pub art: &'static str,
@@ -114,6 +114,48 @@ ${c2}   /      \\
  /   |  |  -\\
 /_-''    ''-_\\"#,
             colors: &[6, 7, 1],
+        }),
+    },
+    Logo {
+        name: "cachyos",
+        full: LogoArt {
+            art: r#"           ${c3}.${c1}-------------------------:
+          .${c2}+=${c1}========================.
+         :${c2}++${c1}===${c2}++===${c1}===============-       :${c2}++${c1}-
+        :${c2}*++${c1}====${c2}+++++==${c1}===========-        .==:
+       -${c2}*+++${c1}=====${c2}+***++=${c1}=========:
+      =${c2}*++++=${c1}=======------------:
+     =${c2}*+++++=${c1}====-                     ${c3}...${c1}
+   .${c2}+*+++++${c1}=-===:                    .${c2}=+++=${c1}:
+  :${c2}++++${c1}=====-==:                     -***${c2}**${c1}+
+ :${c2}++=${c1}=======-=.                      .=+**+${c3}.${c1}
+.${c2}+${c1}==========-.                          ${c3}.${c1}
+ :${c2}+++++++${c1}====-                                ${c3}.${c1}--==-${c3}.${c1}
+  :${c2}++${c1}==========.                             ${c3}:${c2}+++++++${c1}${c3}:
+   ${c1}.-===========.                            =*****+*+
+    ${c1}.-===========:                           .+*****+:
+      ${c1}-=======${c2}++++${c1}:::::::::::::::::::::::::-:  ${c3}.${c1}---:
+       :======${c2}++++${c1}====${c2}+++******************=.
+        ${c1}:=====${c2}+++${c1}==========${c2}++++++++++++++*-
+         ${c1}.====${c2}++${c1}==============${c2}++++++++++*-
+          ${c1}.===${c2}+${c1}==================${c2}+++++++:
+           ${c1}.-=======================${c2}+++:
+             ${c3}.........................."#,
+            colors: &[6, 2, 240],
+        },
+        small: Some(LogoArt {
+            art: r#"     ...........
+    ${c2}/,,,,${c1}...../
+   ${c2}/,,,${c1}..${c2},,${c1}../   ${c2}()
+  ${c2}/,,,,${c1}../
+ ${c2}/,,,${c1}.../     ${c1}/'\
+${c2}/,${c1}...../      ${c2}\,/
+${c2}\,,,,,,\\             ${c1}_
+ ${c2}\,,${c1}....\\           ${c1}/ \
+  ${c1}\...${c2},${c1}..\\          ${c2}\_/
+   ${c1}\..${c2},,,,,,,,,,,,/
+    ${c1}\${c2},,${c1}........${c2},,/"#,
+            colors: &[6, 2, 240],
         }),
     },
     Logo {
@@ -679,6 +721,7 @@ fn canonical(name: &str) -> String {
         "endeavouros" | "endeavour-os" | "endeavour" => "endeavouros",
         "mx" | "mxlinux" | "mx-linux" => "mx",
         "archlinux" | "arch-linux" => "arch",
+        "cachyos" | "cachy-os" => "cachyos",
         "tux" | "gnu-linux" | "generic" => "linux",
         "kali-linux" => "kali",
         "nix" | "nix-os" => "nixos",
@@ -717,4 +760,20 @@ pub fn fallback() -> &'static Logo {
         .iter()
         .find(|logo| logo.name == "linux")
         .expect("built-in linux logo missing")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_cachyos_logo() {
+        assert_eq!(find("CachyOS").expect("cachyos logo").name, "cachyos");
+        assert_eq!(
+            for_distro("cachyos", &["arch".to_string()])
+                .expect("cachyos distro logo")
+                .name,
+            "cachyos"
+        );
+    }
 }
