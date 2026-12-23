@@ -512,9 +512,18 @@ fn compact_disk_value(disk: &DiskInfo, theme: &Theme, name_width: usize) -> Stri
     format!(
         "{name_styled}{name_pad}  {meter}  {}  {}{}",
         format_disk_pair(disk.used, disk.total),
-        theme.bold(&format!("{percent:>3.0}%")),
+        styled_disk_percent(percent, theme),
         temperature_suffix(disk.temperature_c)
     )
+}
+
+fn styled_disk_percent(percent: f64, theme: &Theme) -> String {
+    let text = format!("{percent:>3.0}%");
+    if percent > 95.0 {
+        theme.red(&text)
+    } else {
+        theme.bold(&text)
+    }
 }
 
 fn compact_rows(info: &SystemInfo, theme: &Theme) -> Vec<(&'static str, String)> {
@@ -898,7 +907,6 @@ fn disk_table(disks: &[DiskInfo], theme: &Theme, wsl1: bool) -> Vec<String> {
         } else {
             (disk.used.min(disk.total) as f64 / disk.total as f64 * 100.0).clamp(0.0, 100.0)
         };
-        let pct_plain = format!("{percent:>3.0}%");
         let (used_part, empty_part) = disk_meter_parts(disk.used, disk.total, DISK_METER_WIDTH);
         let meter_styled = format!("{}{}", theme.green(&used_part), theme.gray(&empty_part));
         let (name_plain, name_styled) = disk_name_parts(disk, theme);
@@ -907,7 +915,7 @@ fn disk_table(disks: &[DiskInfo], theme: &Theme, wsl1: bool) -> Vec<String> {
             name_styled,
             meter_styled,
             usage: format_disk_pair(disk.used, disk.total),
-            pct_styled: theme.bold(&pct_plain),
+            pct_styled: styled_disk_percent(percent, theme),
             temp_plain: disk
                 .temperature_c
                 .filter(|temperature| temperature.is_finite())
@@ -1448,6 +1456,19 @@ mod tests {
         assert!(lines[2].contains("D:") && lines[2].contains("[NVMe]"));
         assert!(lines[3].contains("E:") && lines[3].contains("[HDD]"));
         assert!(lines[4].contains("F:") && lines[4].contains("[SSD]"));
+    }
+
+    #[test]
+    fn disk_percent_turns_red_above_95() {
+        let theme = plain_theme();
+        assert_eq!(styled_disk_percent(95.0, &theme), " 95%");
+        assert_eq!(styled_disk_percent(96.0, &theme), " 96%");
+        let color_theme = Theme {
+            enabled: true,
+            accent: 4,
+        };
+        assert!(!styled_disk_percent(95.0, &color_theme).contains(RED));
+        assert!(styled_disk_percent(96.0, &color_theme).contains(RED));
     }
 
     #[test]
