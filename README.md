@@ -46,14 +46,15 @@ La `RAM` y la `VRAM` (GPU) tienen su propio tier:
 | Top | S | Magenta | VRAM > 66 GiB (tarjetas de más de 64 GB) | Más de 64 GB nominales (> 72 GB) |
 
 - Si hay varias GPU se usa la mejor.
-- En WSL, la parte roja del fondo del medidor de `RAM` representa la RAM del anfitrión fuera de la asignación de la VM de WSL (no utilizable desde WSL).
-- Temperaturas: la GPU se muestra siempre si hay dato. Las temperaturas de CPU y discos solo se consultan con `--temperature` (en WSL vía PowerShell: LibreHardwareMonitor HTTP/WMI, OpenHardwareMonitor, ACPI y `Get-StorageReliabilityCounter`).
+- En WSL, la parte roja del fondo del medidor de `RAM` representa la RAM del anfitrión no usable desde WSL.
+- Temperaturas: la GPU se muestra siempre. El resto de temperaturas solo se consultan con `--temperature`.
 
 ## Plataformas soportadas
 
-- **Windows (WSL)**
-- **Linux**
-- **macOS**
+- ✅ **Windows (WSL)**
+- ✅ **Linux**
+- ✅ **macOS**
+- ❌ **Windows (PowerShell)**
 
 Los datos que no se puedan obtener se muestran como `Unknown` sin abortar la ejecución.
 
