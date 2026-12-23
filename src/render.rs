@@ -487,7 +487,19 @@ fn render_row(row: &Row, label_width: usize, theme: &Theme) -> String {
     }
 }
 
-fn compact_disk_value(disk: &DiskInfo, theme: &Theme) -> String {
+fn disk_name_parts(disk: &DiskInfo, theme: &Theme) -> (String, String) {
+    if disk.kind.is_empty() {
+        (disk.name.clone(), disk.name.clone())
+    } else {
+        let tag = format!("[{}]", disk.kind);
+        (
+            format!("{} {}", disk.name, tag),
+            format!("{} {}", disk.name, theme.gray(&tag)),
+        )
+    }
+}
+
+fn compact_disk_value(disk: &DiskInfo, theme: &Theme, name_width: usize) -> String {
     let percent = if disk.total == 0 {
         0.0
     } else {
@@ -495,14 +507,11 @@ fn compact_disk_value(disk: &DiskInfo, theme: &Theme) -> String {
     };
     let (used_part, empty_part) = disk_meter_parts(disk.used, disk.total, DISK_METER_WIDTH);
     let meter = format!("{}{}", theme.green(&used_part), theme.gray(&empty_part));
-    let name = if disk.kind == "Windows" {
-        disk.name.clone()
-    } else {
-        format!("{} {}", disk.name, theme.gray(&format!("[{}]", disk.kind)))
-    };
+    let (name_plain, name_styled) = disk_name_parts(disk, theme);
+    let name_pad = " ".repeat(name_width.saturating_sub(name_plain.chars().count()));
     format!(
-        "{name}  {meter}  {}  {}{}",
-        format_bytes(disk.total),
+        "{name_styled}{name_pad}  {meter}  {}  {}{}",
+        format_disk_pair(disk.used, disk.total),
         theme.bold(&format!("{percent:>3.0}%")),
         temperature_suffix(disk.temperature_c)
     )
@@ -515,8 +524,19 @@ fn compact_rows(info: &SystemInfo, theme: &Theme) -> Vec<(&'static str, String)>
             if info.disks.is_empty() {
                 rows.push(("Disk", "Unknown".to_string()));
             } else {
-                for disk in &info.disks {
-                    rows.push(("Disk", compact_disk_value(disk, theme)));
+                let wsl1 = matches!(&info.wsl, Some(wsl) if wsl.generation == 1);
+                let name_width = info
+                    .disks
+                    .iter()
+                    .map(|disk| disk_name_parts(disk, theme).0.chars().count())
+                    .max()
+                    .unwrap_or(0);
+                for (index, disk) in info.disks.iter().enumerate() {
+                    let mut value = compact_disk_value(disk, theme, name_width);
+                    if index == 0 && wsl1 {
+                        value.push_str(&format!("  {}", theme.red("⚠ WSL1")));
+                    }
+                    rows.push(("Disk", value));
                 }
             }
         } else {
@@ -668,7 +688,8 @@ fn disk_rows(info: &SystemInfo, theme: &Theme) -> Vec<Row> {
     if info.disks.is_empty() {
         return vec![Row::line("Unknown")];
     }
-    disk_table(&info.disks, theme)
+    let wsl1 = matches!(&info.wsl, Some(wsl) if wsl.generation == 1);
+    disk_table(&info.disks, theme, wsl1)
         .into_iter()
         .map(|line| Row::line(line))
         .collect()
@@ -776,11 +797,52 @@ fn meter_line_with_usable(used: u64, total: u64, usable: Option<u64>, theme: &Th
         used as f64 * 100.0 / total as f64
     };
     format!(
-        "{}  {}  {} / {}",
+        "{}  {}  {}",
         render_meter_with_usable(used, total, usable, theme),
         theme.bold(&format!("{:>5.1}%", percent)),
-        format_bytes(used),
-        format_bytes(total)
+        format_memory_pair(used, total)
+    )
+}
+
+/// Format used and total memory in the same unit with one fixed decimal,
+/// e.g. `40.0/64.0 GiB`.
+fn format_memory_pair(used: u64, total: u64) -> String {
+    format_pair(used, total, 1, false)
+}
+
+/// Disk usage pair with two fixed decimals, e.g. `930.90/1000.00 GiB`.
+fn format_disk_pair(used: u64, total: u64) -> String {
+    format_pair(used, total, 2, false)
+}
+
+fn format_pair(used: u64, total: u64, max_decimals: usize, trim_zeros: bool) -> String {
+    const KIB: f64 = 1024.0;
+    const GIB: f64 = KIB * KIB * KIB;
+    fn format_amount(value: f64, decimals: usize, trim_zeros: bool) -> String {
+        let text = format!("{value:.decimals$}");
+        if trim_zeros && text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            text
+        }
+    }
+    let total_f = total as f64;
+    let used_f = used as f64;
+    let (divisor, unit, decimals) = if total_f >= GIB * KIB {
+        (GIB * KIB, "TiB", max_decimals)
+    } else if total_f >= GIB {
+        (GIB, "GiB", max_decimals)
+    } else if total_f >= KIB * KIB {
+        (KIB * KIB, "MiB", max_decimals)
+    } else if total_f >= KIB {
+        (KIB, "KiB", max_decimals)
+    } else {
+        (1.0, "B", max_decimals)
+    };
+    format!(
+        "{}/{} {unit}",
+        format_amount(used_f / divisor, decimals, trim_zeros),
+        format_amount(total_f / divisor, decimals, trim_zeros)
     )
 }
 
@@ -820,12 +882,12 @@ const DISK_GRID_GAP: usize = 3; // visible width of the " │ " separator
 /// Render disks as aligned columns. The distro disk (first) keeps its own
 /// full row with `└─`; the remaining disks are packed into a compact grid of
 /// aligned cells (name/type, fixed-width meter, total and percentage).
-fn disk_table(disks: &[DiskInfo], theme: &Theme) -> Vec<String> {
+fn disk_table(disks: &[DiskInfo], theme: &Theme, wsl1: bool) -> Vec<String> {
     struct Entry {
         name_plain: String,
         name_styled: String,
         meter_styled: String,
-        total: String,
+        usage: String,
         pct_styled: String,
         temp_plain: Option<String>,
     }
@@ -839,20 +901,12 @@ fn disk_table(disks: &[DiskInfo], theme: &Theme) -> Vec<String> {
         let pct_plain = format!("{percent:>3.0}%");
         let (used_part, empty_part) = disk_meter_parts(disk.used, disk.total, DISK_METER_WIDTH);
         let meter_styled = format!("{}{}", theme.green(&used_part), theme.gray(&empty_part));
-        let (name_plain, name_styled) = if disk.kind == "Windows" {
-            (disk.name.clone(), disk.name.clone())
-        } else {
-            let tag = format!("[{}]", disk.kind);
-            (
-                format!("{} {}", disk.name, tag),
-                format!("{} {}", disk.name, theme.gray(&tag)),
-            )
-        };
+        let (name_plain, name_styled) = disk_name_parts(disk, theme);
         Entry {
             name_plain,
             name_styled,
             meter_styled,
-            total: format_bytes(disk.total),
+            usage: format_disk_pair(disk.used, disk.total),
             pct_styled: theme.bold(&pct_plain),
             temp_plain: disk
                 .temperature_c
@@ -873,7 +927,7 @@ fn disk_table(disks: &[DiskInfo], theme: &Theme) -> Vec<String> {
         .unwrap_or(0);
     let all_total_width = entries
         .iter()
-        .map(|entry| entry.total.chars().count())
+        .map(|entry| entry.usage.chars().count())
         .max()
         .unwrap_or(0);
     let temp_width = entries
@@ -897,10 +951,15 @@ fn disk_table(disks: &[DiskInfo], theme: &Theme) -> Vec<String> {
     // Distro row: same layout as before (its own row with └─).
     let distro_label = format!("{}{}", theme.gray("└─ "), distro.name_styled);
     let distro_pad = " ".repeat(all_name_width.saturating_sub(distro.name_plain.chars().count()));
-    let distro_total = format!("{:>width$}", distro.total, width = all_total_width);
+    let distro_total = format!("{:>width$}", distro.usage, width = all_total_width);
     let distro_temp = temp_column(distro);
+    let wsl1_warning = if wsl1 {
+        format!("  {}", theme.red("⚠ WSL1"))
+    } else {
+        String::new()
+    };
     let mut lines = vec![format!(
-        "{distro_label}{distro_pad}  {}  {distro_total}  {}{distro_temp}",
+        "{distro_label}{distro_pad}  {}  {distro_total}  {}{distro_temp}{wsl1_warning}",
         distro.meter_styled, distro.pct_styled
     )];
 
@@ -908,17 +967,10 @@ fn disk_table(disks: &[DiskInfo], theme: &Theme) -> Vec<String> {
         return lines;
     }
 
-    // Remaining disks in a compact, aligned grid.
-    let name_width = rest
-        .iter()
-        .map(|entry| entry.name_plain.chars().count())
-        .max()
-        .unwrap_or(0);
-    let total_width = rest
-        .iter()
-        .map(|entry| entry.total.chars().count())
-        .max()
-        .unwrap_or(0);
+    // Remaining disks in a compact, aligned grid. Column widths are shared
+    // with the first row so every meter starts at the same column.
+    let name_width = all_name_width;
+    let total_width = all_total_width;
     let temp_column_width = if temp_width > 0 { 2 + temp_width } else { 0 };
     let cell_width =
         name_width + 2 + DISK_METER_WIDTH + 2 + total_width + 2 + 4 + temp_column_width;
@@ -930,7 +982,7 @@ fn disk_table(disks: &[DiskInfo], theme: &Theme) -> Vec<String> {
         .iter()
         .map(|entry| {
             let name_pad = " ".repeat(name_width.saturating_sub(entry.name_plain.chars().count()));
-            let total_cell = format!("{:>width$}", entry.total, width = total_width);
+            let total_cell = format!("{:>width$}", entry.usage, width = total_width);
             let temp_cell = temp_column(entry);
             format!(
                 "{}{}  {}  {}  {}{temp_cell}",
@@ -1264,7 +1316,21 @@ mod tests {
         let line = meter_line(30, 100, &theme);
         assert!(!line.contains("available"));
         assert!(line.contains("30.0%"));
-        assert!(line.contains(" / 100 B"));
+        assert!(line.contains("30/100 B"));
+    }
+
+    #[test]
+    fn memory_pair_uses_single_unit() {
+        let gib = 1024u64 * 1024 * 1024;
+        assert_eq!(format_memory_pair(40 * gib, 64 * gib), "40.0/64.0 GiB");
+        assert_eq!(format_memory_pair(0, 16 * gib), "0.0/16.0 GiB");
+        assert_eq!(
+            format_memory_pair(gib * 12 + gib * 3 / 4, gib * 16),
+            "12.8/16.0 GiB"
+        );
+        assert_eq!(format_memory_pair(1024, 2048), "1.0/2.0 KiB");
+        assert_eq!(format_disk_pair(2 * gib, 4 * gib), "2.00/4.00 GiB");
+        assert_eq!(format_disk_pair(gib, 2 * gib), "1.00/2.00 GiB");
     }
 
     #[test]
@@ -1343,15 +1409,16 @@ mod tests {
             temperature_c: None,
         };
         let disks = vec![
-            disk("Distro", "Virtual", 1000, 500),
-            disk("C:", "Windows", 2000, 1000),
-            disk("D:", "Windows", 500, 250),
-            disk("E:", "Windows", 250, 200),
-            disk("F:", "Windows", 1000, 100),
+            disk("/ ", "Distro", 2, 1),
+            disk("C:", "NVMe", 2, 1),
+            disk("D:", "NVMe", 2, 1),
+            disk("E:", "HDD", 2, 1),
+            disk("F:", "SSD", 2, 1),
         ];
-        let lines = disk_table(&disks, &theme);
-        assert_eq!(lines.len(), 3);
-        assert!(lines[0].starts_with("└─ Distro [Virtual]  "));
+        let lines = disk_table(&disks, &theme, false);
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].starts_with("└─ /  [Distro]  "));
+        assert!(lines[0].contains("1.00/2.00 GiB"));
 
         let meter_positions = |line: &str| -> Vec<usize> {
             let chars: Vec<char> = line.chars().collect();
@@ -1370,21 +1437,17 @@ mod tests {
             positions
         };
 
-        assert_eq!(meter_positions(&lines[0]), vec![21]);
+        for line in &lines {
+            assert_eq!(meter_positions(line), vec![16]);
+        }
         assert!(lines[0].contains("████░░░░"));
-        let separator = lines[1]
-            .chars()
-            .position(|c| c == '│')
-            .expect("column separator");
-        // Second cell starts after " │ "; then name (2) + two spaces.
-        let expected = vec![7, separator + 2 + 2 + 2];
         for line in &lines[1..] {
             assert!(line.starts_with("   "));
-            assert_eq!(meter_positions(line), expected);
-            assert!(!line.contains("[Windows]"));
         }
-        assert!(lines[1].contains("C:") && lines[1].contains("D:"));
-        assert!(lines[2].contains("E:") && lines[2].contains("F:"));
+        assert!(lines[1].contains("C:") && lines[1].contains("[NVMe]"));
+        assert!(lines[2].contains("D:") && lines[2].contains("[NVMe]"));
+        assert!(lines[3].contains("E:") && lines[3].contains("[HDD]"));
+        assert!(lines[4].contains("F:") && lines[4].contains("[SSD]"));
     }
 
     #[test]
@@ -1393,21 +1456,21 @@ mod tests {
         let gib = 1024u64 * 1024 * 1024;
         let disks = vec![
             DiskInfo {
-                name: "Distro".to_string(),
-                kind: "Virtual".to_string(),
+                name: "/ ".to_string(),
+                kind: "Distro".to_string(),
                 total: 1000 * gib,
                 used: 500 * gib,
                 temperature_c: Some(42.0),
             },
             DiskInfo {
                 name: "C:".to_string(),
-                kind: "Windows".to_string(),
+                kind: "NVMe".to_string(),
                 total: 2000 * gib,
                 used: 1000 * gib,
                 temperature_c: Some(38.0),
             },
         ];
-        let lines = disk_table(&disks, &theme);
+        let lines = disk_table(&disks, &theme, false);
         assert!(lines[0].contains("🌡 42°C"));
         assert!(lines[1].contains("🌡 38°C"));
     }
@@ -1425,6 +1488,7 @@ mod tests {
                 version: Some("3.0.5.0".to_string()),
                 wslg_version: Some("1.0.79".to_string()),
                 distro: "Debian GNU/Linux 13 (trixie)".to_string(),
+                generation: 2,
             }),
             cpu: CpuInfo {
                 model: "AMD Ryzen 7 5800X 8-Core Processor".to_string(),
@@ -1453,15 +1517,15 @@ mod tests {
             battery: None,
             disks: vec![
                 DiskInfo {
-                    name: "Distro".to_string(),
-                    kind: "Virtual".to_string(),
+                    name: "/ ".to_string(),
+                    kind: "Distro".to_string(),
                     total: 1000 * gib,
                     used: 920 * gib,
                     temperature_c: None,
                 },
                 DiskInfo {
                     name: "C:".to_string(),
-                    kind: "Windows".to_string(),
+                    kind: "NVMe".to_string(),
                     total: 1000 * gib,
                     used: 990 * gib,
                     temperature_c: Some(42.0),
@@ -1497,6 +1561,28 @@ mod tests {
             let output = render(&info, None, Layout::Compact, true, Some(width));
             assert!(output.lines().all(|line| visible_ansi_width(line) <= width));
         }
+    }
+
+    #[test]
+    #[test]
+    fn wsl1_warning_appears_right_of_first_disk() {
+        let mut info = sample_info();
+        if let Some(wsl) = info.wsl.as_mut() {
+            wsl.generation = 1;
+        }
+        let output = render(&info, None, Layout::NoLogo, false, None);
+        let first_disk = output
+            .lines()
+            .find(|line| line.contains("/  [Distro]"))
+            .expect("first disk line");
+        assert!(first_disk.contains("⚠ WSL1"));
+
+        let compact = render(&info, None, Layout::Compact, false, Some(80));
+        let compact_disk = compact
+            .lines()
+            .find(|line| line.contains("/  [Distro]"))
+            .expect("compact first disk");
+        assert!(compact_disk.contains("⚠ WSL1"));
     }
 
     #[test]

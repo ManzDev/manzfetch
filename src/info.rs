@@ -54,6 +54,8 @@ pub struct WslInfo {
     pub version: Option<String>,
     pub wslg_version: Option<String>,
     pub distro: String,
+    /// WSL generation of this distro: `1` or `2`.
+    pub generation: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -65,9 +67,9 @@ pub struct BatteryInfo {
 
 #[derive(Debug, Clone)]
 pub struct DiskInfo {
-    /// Display label: `Distro`, a Windows drive (`C:`) or a mount point.
+    /// Display label: `/`, a Windows drive (`C:`) or a mount point.
     pub name: String,
-    /// Disk type: `NVMe`, `SSD`, `HDD`, `eMMC`, `Virtual`, `Windows`, `LVM`, `Disk`.
+    /// Disk type: `NVMe`, `SSD`, `HDD`, `eMMC`, `USB`, `SCM`, `Virtual`, `Windows`, `LVM`, `Disk`.
     pub kind: String,
     pub total: u64,
     pub used: u64,
@@ -308,6 +310,7 @@ fn collect_linux(info: &mut SystemInfo, temperatures: bool) {
     let wsl_detected = is_wsl(&kernel_lower);
     let mut host_ram = None;
     let mut host_temps = None;
+    let mut host_disk_types: Vec<(String, String)> = Vec::new();
     if wsl_detected {
         let cli = wsl_cli_info();
         let WindowsHostInfo {
@@ -315,26 +318,25 @@ fn collect_linux(info: &mut SystemInfo, temperatures: bool) {
             version,
             ram,
             battery,
+            disk_types,
         } = windows_host_info();
         if temperatures {
             host_temps = Some(windows_temperatures());
         }
         info.os_edition = edition.unwrap_or_else(|| "Windows".to_string());
         info.os_version = cli.windows_version.or(version);
-        let wsl_version = cli.wsl_version.or_else(|| {
-            Some(if kernel_lower.contains("wsl2") {
-                "2".to_string()
-            } else {
-                "1".to_string()
-            })
-        });
+        let wsl_version = cli
+            .wsl_version
+            .or_else(|| Some(detect_wsl_generation(&kernel_lower).to_string()));
         info.wsl = Some(WslInfo {
             version: wsl_version,
             wslg_version: cli.wslg_version,
             distro: distro.display_name(),
+            generation: detect_wsl_generation(&kernel_lower),
         });
         info.battery = battery;
         host_ram = ram;
+        host_disk_types = disk_types;
     } else {
         info.os_edition = distro.edition();
         info.os_version = distro.version();
@@ -361,6 +363,7 @@ fn collect_linux(info: &mut SystemInfo, temperatures: bool) {
     info.uptime_secs = uptime_linux();
     info.load5 = loadavg_linux();
     info.disks = disks_linux(temperatures);
+    apply_windows_disk_types(&mut info.disks, &host_disk_types);
     if let Some(host) = host_temps.as_ref() {
         apply_host_disk_temperatures(&mut info.disks, host);
     }
@@ -422,6 +425,23 @@ fn is_wsl(kernel_lower: &str) -> bool {
             .unwrap_or(false)
     });
     env_marker || kernel_lower.contains("microsoft") || kernel_lower.contains("wsl")
+}
+
+/// Distinguish WSL1 (legacy 4.4 Microsoft kernel) from WSL2.
+/// Older WSL2 kernels use `microsoft-standard` without the `WSL2` suffix.
+#[cfg(target_os = "linux")]
+fn detect_wsl_generation(kernel_lower: &str) -> u8 {
+    if kernel_lower.contains("wsl2") || kernel_lower.contains("microsoft-standard") {
+        return 2;
+    }
+    if kernel_lower.contains("microsoft") {
+        return 1;
+    }
+    if std::path::Path::new("/run/WSL").exists() {
+        2
+    } else {
+        1
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -486,6 +506,8 @@ struct WindowsHostInfo {
     version: Option<String>,
     ram: Option<MemInfo>,
     battery: Option<BatteryInfo>,
+    /// Drive letter (`C:`) to detected disk type (`NVMe`, `SSD`, `HDD`, ...).
+    disk_types: Vec<(String, String)>,
 }
 
 /// Host RAM in WSL: prefer the sum of installed memory modules and fall back
@@ -748,6 +770,18 @@ fn apply_host_gpu_temperatures(gpus: &mut [Gpu], host: &HostTemperatures) {
 }
 
 #[cfg(target_os = "linux")]
+fn apply_windows_disk_types(disks: &mut [DiskInfo], types: &[(String, String)]) {
+    for disk in disks.iter_mut() {
+        if let Some((_, kind)) = types
+            .iter()
+            .find(|(letter, _)| letter.eq_ignore_ascii_case(&disk.name))
+        {
+            disk.kind = kind.clone();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn apply_host_disk_temperatures(disks: &mut [DiskInfo], host: &HostTemperatures) {
     for disk in disks.iter_mut().filter(|disk| disk.temperature_c.is_none()) {
         let Some((_, model)) = host
@@ -782,6 +816,23 @@ fn windows_host_info() -> WindowsHostInfo {
         "$pct = [math]::Round(100 * $b.RemainingCapacity / $b.FullChargedCapacity); ",
         "$mins = if ($b.DischargeRate -gt 0) { [math]::Round(60 * $b.RemainingCapacity / $b.DischargeRate) } else { -1 }; ",
         "'battery|' + $pct + '|' + $mins",
+        "}; ",
+        "$pd = @{}; ",
+        "Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object { ",
+        "$media = [int]$_.MediaType; $bus = [int]$_.BusType; $type = 'Disk'; ",
+        "if ($bus -eq 17) { $type = 'NVMe' } elseif ($media -eq 4) { $type = 'SSD' } ",
+        "elseif ($media -eq 3) { $type = 'HDD' } elseif ($media -eq 5) { $type = 'SCM' } ",
+        "elseif ($bus -eq 7) { $type = 'USB' }; ",
+        "$pd[[string]$_.DeviceId] = $type",
+        "}; ",
+        "$parts = @{}; ",
+        "Get-CimInstance -ClassName Win32_DiskDriveToDiskPartition -ErrorAction SilentlyContinue | ",
+        "ForEach-Object { $parts[$_.Dependent.DeviceID] = $_.Antecedent.DeviceID }; ",
+        "Get-CimInstance -ClassName Win32_LogicalDiskToPartition -ErrorAction SilentlyContinue | ForEach-Object { ",
+        "$disk = $parts[$_.Antecedent.DeviceID]; ",
+        "if ($disk -match 'PHYSICALDRIVE(\\d+)' -and $pd.ContainsKey($Matches[1])) { ",
+        "'disktype|' + $_.Dependent.DeviceID + '|' + $pd[$Matches[1]]",
+        "}",
         "}; exit 0"
     );
 
@@ -791,6 +842,7 @@ fn windows_host_info() -> WindowsHostInfo {
     let mut mem_installed = None;
     let mut mem_visible_kb = None;
     let mut mem_free_kb = None;
+    let mut disk_types = Vec::new();
 
     if let Some(out) = cmd_output(
         "powershell.exe",
@@ -842,6 +894,14 @@ fn windows_host_info() -> WindowsHostInfo {
                         });
                     }
                 }
+                "disktype" => {
+                    let mut parts = value.split('|');
+                    let letter = parts.next().map(str::trim).unwrap_or("");
+                    let kind = parts.next().map(str::trim).unwrap_or("");
+                    if !letter.is_empty() && !kind.is_empty() {
+                        disk_types.push((letter.to_string(), kind.to_string()));
+                    }
+                }
                 _ => {}
             }
         }
@@ -855,6 +915,7 @@ fn windows_host_info() -> WindowsHostInfo {
         version,
         ram: host_ram_info(mem_installed, mem_visible_kb, mem_free_kb),
         battery,
+        disk_types,
     }
 }
 
@@ -1766,17 +1827,10 @@ fn disks_linux(temperatures: bool) -> Vec<DiskInfo> {
         // The distro disk is the root filesystem and always goes first.
         if row.mount == "/" {
             if root.is_none() {
-                let kind = if is_real_disk_device(&row.source) {
-                    disk_kind(&row.source)
-                } else if is_virtual_fstype(&row.fstype) {
-                    "Virtual".to_string()
-                } else {
-                    "Disk".to_string()
-                };
                 seen.insert(row.source.clone());
                 root = Some(DiskInfo {
-                    name: "Distro".to_string(),
-                    kind,
+                    name: "/ ".to_string(),
+                    kind: "Distro".to_string(),
                     total: row.total,
                     used: row.used,
                     temperature_c,
@@ -1949,10 +2003,20 @@ fn is_virtual_fstype(fstype: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn disk_kind(device: &str) -> String {
     let name = device.rsplit('/').next().unwrap_or(device);
-    if device.starts_with("/dev/mapper/") || name.starts_with("dm-") {
+    let base = base_block_name(name).unwrap_or_else(|| name.to_string());
+    if device.starts_with("/dev/mapper/") || base.starts_with("dm-") || name.starts_with("dm-") {
+        let slaves = format!("/sys/block/{base}/slaves");
+        if let Ok(entries) = std::fs::read_dir(&slaves) {
+            for entry in entries.flatten() {
+                let slave = entry.file_name().to_string_lossy().into_owned();
+                let kind = disk_kind(&format!("/dev/{slave}"));
+                if kind != "Disk" {
+                    return kind;
+                }
+            }
+        }
         return "LVM".to_string();
     }
-    let base = base_block_name(name).unwrap_or_else(|| name.to_string());
     if base.starts_with("nvme") {
         return "NVMe".to_string();
     }
@@ -2227,8 +2291,8 @@ fn disks_macos() -> Vec<DiskInfo> {
     let Some(out) = cmd_output("diskutil", &["info", "/"]) else {
         return df_root_macos()
             .map(|(total, used)| DiskInfo {
-                name: "Distro".to_string(),
-                kind: "Disk".to_string(),
+                name: "/ ".to_string(),
+                kind: "Distro".to_string(),
                 total,
                 used,
                 temperature_c: None,
@@ -2237,30 +2301,14 @@ fn disks_macos() -> Vec<DiskInfo> {
             .collect();
     };
 
-    let lower = out.to_lowercase();
-    let solid = out.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("Solid State:")
-            .map(|value| value.trim().to_lowercase())
-    });
-    let kind = if lower.contains("nvme") || lower.contains("nvmexpress") {
-        "NVMe"
-    } else {
-        match solid.as_deref() {
-            Some("yes") => "SSD",
-            Some("no") => "HDD",
-            _ => "Disk",
-        }
-    };
-
     let total = diskutil_bytes(&out, "Container Total Space:");
     let free = diskutil_bytes(&out, "Container Free Space:");
     if let (Some(total), Some(free)) = (total, free) {
         if total > 0 {
             let free = free.min(total);
             return vec![DiskInfo {
-                name: "Distro".to_string(),
-                kind: kind.to_string(),
+                name: "/ ".to_string(),
+                kind: "Distro".to_string(),
                 total,
                 used: total - free,
                 temperature_c: None,
@@ -2270,8 +2318,8 @@ fn disks_macos() -> Vec<DiskInfo> {
 
     df_root_macos()
         .map(|(total, used)| DiskInfo {
-            name: "Distro".to_string(),
-            kind: kind.to_string(),
+            name: "/ ".to_string(),
+            kind: "Distro".to_string(),
             total,
             used,
             temperature_c: None,
@@ -2457,5 +2505,39 @@ mod tests {
         }];
         apply_host_disk_temperatures(&mut disks, &host);
         assert_eq!(disks[0].temperature_c, Some(35.0));
+    }
+
+    #[test]
+    fn detects_wsl_generation_from_kernel() {
+        assert_eq!(
+            detect_wsl_generation("6.18.58.1-microsoft-standard-wsl2"),
+            2
+        );
+        assert_eq!(detect_wsl_generation("4.19.128-microsoft-standard"), 2);
+        assert_eq!(detect_wsl_generation("4.4.0-19041-microsoft"), 1);
+    }
+
+    #[test]
+    fn applies_windows_disk_types_by_drive_letter() {
+        let mut disks = vec![
+            DiskInfo {
+                name: "Distro".to_string(),
+                kind: "Virtual".to_string(),
+                total: 100,
+                used: 10,
+                temperature_c: None,
+            },
+            DiskInfo {
+                name: "D:".to_string(),
+                kind: "Windows".to_string(),
+                total: 100,
+                used: 10,
+                temperature_c: None,
+            },
+        ];
+        let types = vec![("D:".to_string(), "NVMe".to_string())];
+        apply_windows_disk_types(&mut disks, &types);
+        assert_eq!(disks[0].kind, "Virtual");
+        assert_eq!(disks[1].kind, "NVMe");
     }
 }
