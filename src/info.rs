@@ -2173,9 +2173,15 @@ fn macos_uptime() -> Option<u64> {
 #[cfg(target_os = "macos")]
 fn macos_loadavg() -> Option<f64> {
     let out = cmd_output("sysctl", &["-n", "vm.loadavg"])?;
-    out.split_whitespace()
-        .filter_map(|token| token.parse::<f64>().ok())
-        .nth(1)
+    parse_macos_loadavg(&out)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_loadavg(out: &str) -> Option<f64> {
+    let value = out.split_whitespace().nth(1)?.replace(',', ".");
+    value
+        .parse::<f64>()
+        .ok()
         .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
@@ -2515,6 +2521,12 @@ mod tests {
         );
         assert_eq!(detect_wsl_generation("4.19.128-microsoft-standard"), 2);
         assert_eq!(detect_wsl_generation("4.4.0-19041-microsoft"), 1);
+    }
+
+    #[test]
+    fn parses_macos_loadavg_with_comma_decimal() {
+        assert_eq!(parse_macos_loadavg("{ 1.25 2.50 3.75 }"), Some(2.5));
+        assert_eq!(parse_macos_loadavg("{ 1,25 2,50 3,75 }"), Some(2.5));
     }
 
     #[test]
